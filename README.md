@@ -6,7 +6,7 @@ Official documentation and examples for the Jokelboard Programmatic Board API an
 - Compatibility base URL: `https://jokelboard.com/api/v1`
 - Sandbox base URL (no paid plan needed; any account can mint a sandbox key): `https://api.jokelboard.com/api/sandbox/v1`
 - Status: Stable
-- Last updated: 17 November 2026
+- Last updated: 1 December 2026
 
 The Programmatic Board API lets external applications, scripts, CI jobs, and automation agents read and update Jokelboard boards over HTTPS. Requests use bearer API keys and JSON payloads.
 
@@ -24,6 +24,7 @@ The Programmatic Board API lets external applications, scripts, CI jobs, and aut
 - [Organisation key endpoint permissions](#organisation-key-endpoint-permissions)
 - [Programmatic Board API](#programmatic-board-api)
 - [Vault](#vault)
+- [Events](#events)
 - [Board Plugin API](#board-plugin-api)
 - [Sandbox API](#sandbox-api)
 - [Data Model](#data-model)
@@ -45,6 +46,8 @@ The current API has four related surfaces:
 2. Bearer-authenticated `/api/v1/*` Programmatic Board API endpoints for board, list, card, comment, and move operations.
 3. Bearer-authenticated `/api/v1/plugin/*` endpoints for the smaller Board Plugin API checklist surface.
 4. A [Sandbox API](#sandbox-api) under `/api/sandbox/v1/*`: the same routes on fake data, for building and testing an integration before you have a paid plan. It takes a free sandbox key that any account can mint.
+
+[Events](#events) tell a key when a board it reads changes, over a WebSocket or a webhook, so an integration does not have to poll.
 
 Programmatic Board API operations include:
 
@@ -553,7 +556,7 @@ Cheap probe for polling. Returns only identity and the current `revision` (`upda
 }
 ```
 
-Recommended poll loop: store `revision`, call this endpoint (or send `If-None-Match` on the full GET), and only refetch `GET /api/v1/boards/:id` when the revision changes.
+Recommended poll loop: store `revision`, call this endpoint (or send `If-None-Match` on the full GET), and only refetch `GET /api/v1/boards/:id` when the revision changes. To be told instead of asking, use [Events](#events).
 
 ### Write responses
 
@@ -970,6 +973,256 @@ Errors:
 
 ---
 
+## Events
+
+A key can be told when a board it reads changes, instead of polling the revision. There are two ways, and they carry the same event:
+
+| | Event stream | Webhook |
+|---|---|---|
+| How | A WebSocket your client opens | An HTTPS `POST` to your server |
+| Use it when | You cannot receive requests: a bot behind NAT, a CI job, a desktop tool | You already run a public HTTPS service |
+| Set up | Nothing: connect with the key | One webhook for each key, set where the key is managed |
+| Delivery | While connected. Nothing is replayed after a reconnect | At least once, retried for up to 24 hours |
+
+Both need a Programmatic Board API key with the `boards:read` scope. An organisation key also needs the `boards.read` and `boards.list` [endpoint permissions](#organisation-key-endpoint-permissions): events name every board of the organisation as it changes, so a key that may not list boards is not told of them either. The Sandbox API has neither.
+
+### The event
+
+```json
+{
+  "id": "evt_8XVZN0vOcvA94gAM",
+  "type": "board.changed",
+  "boardId": "board-abc123",
+  "revision": 1796073991785,
+  "at": 1796073991787
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `id` | Unique to the event. A webhook retry carries the same `id`, and an `id` always carries the same `revision`, on the stream and in a webhook. |
+| `type` | `board.changed`. A webhook test sends `ping`, which has only `id`, `type` and `at`. Ignore types you do not know: more may be added. |
+| `boardId` | The board that changed. |
+| `revision` | The board's revision now: what `GET /api/v1/boards/:id/revision` returns and what a write takes. |
+| `at` | When the change was announced, in milliseconds. |
+
+An event says that a board changed, never what changed or who changed it. Read the board with your key to find out; the vault and the board's access rules then apply to what you are given, as on any read.
+
+What to rely on:
+
+- **You hear about a board exactly when your key could read it.** A board key hears about its board, a profile key about its owner's personal boards, an organisation key about that organisation's boards. This is checked each time an event is sent, so a key that loses a board, or whose plan lapses, stops hearing about it.
+- **Changes are gathered.** A board being edited saves every few seconds. The first change is announced at once; changes in the following second are announced together, as one event with the revision the board has by then. Expect at most one event a second for a board.
+- **Treat an event as "read this board again".** Compare `revision` with the one you hold and skip the read when they are equal. Your own writes are announced too: the `revision` in the event is the one your write was answered with.
+- **Order is not guaranteed.** A higher `revision` is newer.
+- Votes on cards produce no event. They are not part of the board document the API serves.
+- Anything that moves a board's `revision` produces one, not only an edit to its cards: renaming its URL, or moving it into an organisation, for example.
+
+### Event stream: GET /api/v1/events
+
+Open a WebSocket and send the key in the `Authorization` header, as on any request:
+
+```bash
+npx wscat -c wss://api.jokelboard.com/api/v1/events \
+  -H "Authorization: Bearer $JKB_TOKEN"
+```
+
+```text
+< {"type":"hello","key":{"id":"tok_abc123","kind":"board"},"heartbeatSeconds":30}
+< {"id":"evt_8XVZN0vOcvA94gAM","type":"board.changed","boardId":"board-abc123","revision":1796073991785,"at":1796073991787}
+```
+
+The key is accepted in the header only, not in the URL and not in a message. A browser's `WebSocket` cannot set that header, which is deliberate: an API key does not belong in a web page. Connect from a server, a script or a desktop tool.
+
+Every message is one JSON object in a text frame.
+
+| From | Message | Meaning |
+|---|---|---|
+| Server | `{ "type": "hello", "key": { "id", "kind" }, "heartbeatSeconds": 30 }` | First message after the handshake. |
+| Server | `{ "type": "board.changed", ... }` | An [event](#the-event). |
+| You | `{ "type": "ping" }` | Optional. Answered `{ "type": "pong" }`. |
+| Server | `{ "type": "error", "error": "unknown_message" }` | You sent anything else. The stream stays open. |
+
+The server sends a WebSocket ping every 30 seconds. WebSocket libraries answer it for you; a client that does not is disconnected after the next one.
+
+**A stream has no history.** When you connect, and every time you reconnect, read the revision of each board you follow once (`GET /api/v1/boards/:id/revision`), then rely on events.
+
+**Reconnect.** Streams are closed when the service is deployed, and now and then by the network in between. Reconnect with a delay that grows (1 s, 2 s, 4 s, up to a minute) and has some randomness in it, so that clients do not all return in the same instant. [`node-event-stream.js`](./Examples/node-event-stream.js) does this.
+
+A handshake that is refused is answered as the REST call would be, with the same JSON errors:
+
+| HTTP | `error` | Meaning |
+|---|---|---|
+| 401 | `api_token_required`, `invalid_api_token` | No key, or one that is unknown, revoked or expired |
+| 403 | `api_scope_required`, `api_endpoint_permission_denied`, `api_access_blocked` | The key cannot list and read boards, or the plan behind it (the account's, or for an organisation key the organisation's) does not include the API |
+| 426 | `upgrade_required` | The URL was fetched, not opened as a WebSocket |
+| 429 | `too_many_streams` | The key, its account or organisation, or your address already holds as many streams as it may ([limits](#event-limits)) |
+| 429 | `rate_limited` | Too many connection attempts ([limits](#event-limits)) |
+| 503 | `server_restarting` | The service is restarting. Connect again after a moment |
+
+Once open, a stream ends with one of these close codes:
+
+| Code | Meaning | What to do |
+|---|---|---|
+| `1001` | The service is restarting | Reconnect |
+| `1006` | The connection was lost | Reconnect |
+| `1008` | You sent too many frames: messages, and WebSocket pings and pongs, count alike | Fix the client, then reconnect |
+| `1009` | You sent a message over 1 KiB | Fix the client, then reconnect |
+| `4401` | The key was revoked or has expired | Stop. Mint a new key |
+| `4403` | The plan behind the key no longer includes the API | Stop until the plan is restored |
+
+### Webhooks
+
+> Webhooks are being rolled out. Until they are enabled the endpoints below answer `404 not_found` and the key pages show no **Webhook** control. The event stream is available now.
+
+A key can have one webhook: an HTTPS address that is sent the events the key would hear on a stream. Set it where the key is managed:
+
+- **A board key:** the board's **Automations** menu, **Programmatic Board API**, **Events**.
+- **A profile key:** **User Settings -> Security -> API Keys**, the key's **Webhook** button.
+- **An organisation key:** the organisation's **API Keys** tab, the key's **Webhook** button.
+
+or with the session-authenticated endpoints beside the key's own:
+
+| Keys | List | One key's webhook |
+|---|---|---|
+| A board's | `GET /api/v1/boards/:id/webhooks` | `/api/v1/boards/:id/tokens/:tokenId/webhook` |
+| Profile | `GET /api/me/webhooks` | `/api/me/tokens/:tokenId/webhook` |
+| An organisation's | `GET /api/organisations/:id/webhooks` | `/api/organisations/:id/tokens/:tokenId/webhook` |
+
+Like the key endpoints, these take the website's session cookie and CSRF token, not a bearer key. `PUT` also needs a fresh sign-in, as minting a key does: a session older than five minutes is answered `401 reauth_required` with a `reauthPath` to sign in again. Listing, testing and removing do not.
+
+**Only the member a key acts as can set or test its webhook:** whoever created a board or profile key, or the creator of an organisation key. Anyone else is answered `403 webhook_key_owner_required`. A key's events follow that member's access to the boards, so an address they set stops being told when they lose that access; if a colleague could point your key at an address of theirs, they would keep hearing about your boards after leaving. Anyone who manages the keys can see that a key has a webhook and can remove it. To send your own events somewhere, create a key of your own.
+
+The list answers `{ "webhooks": [...], "ownTokenIds": [...] }`: every webhook on that surface, and the ids of the keys whose webhook you may set.
+
+| Method | Body | Answer |
+|---|---|---|
+| `PUT .../webhook` | `{ "url": "https://..." }` | `201` `{ webhook, secret }` for a new webhook. The signing secret (`whsec_...`) is shown this once. |
+| `PUT .../webhook` | `{ "url": "https://..." }` on an existing one | `200` `{ webhook }`. The address changes; the secret is kept. |
+| `PUT .../webhook` | `{ "rotateSecret": true }` | `200` `{ webhook, secret }`. A new secret; the old one stops working at once. |
+| `PUT .../webhook` | `{}` | `200` `{ webhook }`. Turns a disabled webhook back on where it is. |
+| `DELETE .../webhook` | | `200` `{ "ok": true }` |
+| `POST .../webhook/test` | | `200` `{ ok, status, error, durationMs }` after sending one `ping` event. `error` is `http_<status>`, `timeout` or `unreachable` (no answer could be had from the host). A host that does not resolve, or whose certificate is not trusted, may be reported instead as a `5xx` status of Cloudflare's, which makes the request, such as `http_526`. `429 webhook_busy` while a delivery to the webhook, or to its host, is in flight: try again in a moment. `503 webhooks_unavailable` when Jokelboard could not send the test at all, which says nothing about your address |
+
+```json
+{
+  "webhook": {
+    "tokenId": "tok_abc123",
+    "host": "hooks.example.com",
+    "urlPreview": "https://hooks.example.com/…a1b2",
+    "status": "active",
+    "disabledReason": null,
+    "createdAt": 1796073000000,
+    "updatedAt": 1796073000000,
+    "failingSince": null,
+    "retryAt": null,
+    "lastAttemptAt": 1796073991800,
+    "lastSuccessAt": 1796073991800,
+    "lastStatus": 200,
+    "lastError": null
+  }
+}
+```
+
+The address is never sent back in full, only its host and last characters: a webhook address often carries its own credential, and on a board everyone who manages the board's keys sees this. `status` is `active`, `failing` (the last attempt failed and it is being retried) or `disabled`.
+
+A webhook address must be `https://` on the standard port, with no username or password, and must name a host that is reachable from the internet: a hostname, not an IP address. Anything else is refused with `400 invalid_webhook_url` and a `reason`: `invalid_url`, `insecure_scheme`, `blocked_port`, `credentials_in_url`, `blocked_hostname` or `blocked_address` (an IP address was given). A key that would never be sent an event cannot have one, or test one (`400 webhook_unsupported_key`): a plugin key, or an organisation key without the `boards.read` and `boards.list` permissions. The keys of one account, or of one organisation, can have 20 webhooks between them (`409 webhook_limit`); a profile or organisation key reaches many boards with one. Revoking a key removes its webhook.
+
+#### A delivery
+
+```http
+POST /your/path HTTP/1.1
+Content-Type: application/json
+User-Agent: Jokelboard-Webhooks/1
+X-Jokelboard-Delivery: whd_Zk3vJ0aUq1Yp9xNw
+X-Jokelboard-Signature: t=1796073991,v1=5f2b...c9
+```
+
+```json
+{
+  "id": "whd_Zk3vJ0aUq1Yp9xNw",
+  "sentAt": 1796073991800,
+  "events": [
+    { "id": "evt_8XVZN0vOcvA94gAM", "type": "board.changed", "boardId": "board-abc123", "revision": 1796073991785, "at": 1796073991787 }
+  ]
+}
+```
+
+`events` usually holds one event. It holds several (50 at most) when boards changed while an earlier request to you was in flight or being paced: you are sent one request at a time, at most one every 5 seconds, and a board appears in a request once, with its latest revision.
+
+Answer with any `2xx` within 10 seconds. Do the work afterwards: a receiver that reads boards before it answers will time out. Anything else is a failure, including a redirect, which is never followed.
+
+Deliveries arrive from Cloudflare's network, not from one fixed address. Do not allow-list them by IP address: [verify the signature](#verifying-a-webhook).
+
+| What happens | What Jokelboard does |
+|---|---|
+| A failure | Tries again after 30 seconds, then 2 minutes, 10 minutes, 1 hour, and every 6 hours. The events keep their `id`; the delivery gets a new one. |
+| `429` or `503` with `Retry-After` | Waits that long if it is longer than the step above (6 hours at most). |
+| An event undelivered for 24 hours | Drops it. |
+| `410 Gone` | Disables the webhook at once. |
+| Every delivery failing for 3 days | Disables the webhook. |
+
+A disabled webhook is sent nothing and nothing is queued for it. Save it again to turn it back on, then read your boards once, as after a reconnect. Saving a webhook that is waiting to retry sends what is queued straight away, so after fixing your receiver you do not have to wait out the delay.
+
+#### Verifying a webhook
+
+Anyone can POST to your address. The signature proves a request came from Jokelboard and was not altered.
+
+`X-Jokelboard-Signature` is `t=<unix seconds>,v1=<hex>`, where `v1` is the HMAC-SHA256, keyed with the webhook's secret, of the text `<t>.<raw body>`. To verify:
+
+1. Read the body as the bytes that arrived. Do not parse and re-serialise it first.
+2. Compute `HMAC-SHA256(secret, t + "." + body)` as lowercase hex.
+3. Compare it with `v1` in constant time.
+4. Refuse a `t` more than 5 minutes from your clock, so a captured request cannot be replayed later.
+
+```js
+const crypto = require('node:crypto');
+
+function verify(secret, signatureHeader, rawBody, toleranceSeconds = 300) {
+  const match = /^t=(\d+),v1=([0-9a-f]{64})$/.exec(signatureHeader || '');
+  if (!match) return false;
+  const [, t, v1] = match;
+  if (Math.abs(Date.now() / 1000 - Number(t)) > toleranceSeconds) return false;
+  const expected = crypto.createHmac('sha256', secret).update(`${t}.${rawBody}`).digest('hex');
+  return crypto.timingSafeEqual(Buffer.from(expected), Buffer.from(v1));
+}
+```
+
+```python
+import hashlib, hmac, re, time
+
+def verify(secret: str, signature_header: str, raw_body: bytes, tolerance: int = 300) -> bool:
+    match = re.fullmatch(r"t=(\d+),v1=([0-9a-f]{64})", signature_header or "")
+    if not match:
+        return False
+    t, v1 = match.groups()
+    if abs(time.time() - int(t)) > tolerance:
+        return False
+    expected = hmac.new(secret.encode(), t.encode() + b"." + raw_body, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(expected, v1)
+```
+
+Delivery is at least once, so the same event can arrive twice. Keep the `id` of events you have handled, or simply compare `revision` with the one you hold. [`node-webhook-receiver.js`](./Examples/node-webhook-receiver.js) is a complete receiver.
+
+### Event limits
+
+| Limit | Value |
+|---|---|
+| Streams open at once for one key | 8 |
+| Streams open at once for all the keys of one account, or of one organisation | 32 |
+| Streams open at once from one IP address (an IPv6 /56 counts as one) | 32 |
+| Connection attempts for one key | 30 in 5 minutes, on top of the [request budgets](#rate-limits-and-quotas) every request spends |
+| Frames you send on a stream (messages, pings and pongs) | 20 in 10 seconds, 1 KiB each |
+| Events for one board | 1 a second |
+| Webhooks for one key | 1 |
+| Webhooks for all the keys of one account, or of one organisation | 20 |
+| Webhook requests to one address | 1 at a time, 1 every 5 seconds |
+| Webhook requests in flight to one host, whoever they are for | 2 |
+| Events in one webhook request | 50 |
+| Saving or removing webhooks | 30 an hour for an account |
+| Webhook tests | 10 in 10 minutes for an account |
+
+---
+
 ## Board Plugin API
 
 The Board Plugin API uses bearer auth and either `plugin:checklist` or `boards:write` scope.
@@ -1133,6 +1386,7 @@ The sandbox is deliberately simple. These are the differences from production:
 - **Bot identity on whole-board writes.** The `org` persona signs comments as the bot, but a whole-board `PUT` is not re-stamped, whereas production also overwrites forged bot stamps.
 - **Every persona that can write can also read**, so the board-less write reply a restricted key gets in production (see [Write responses](#write-responses)) cannot be produced here.
 - `board.url` points back into the sandbox, responses are not gzipped, and there are no side effects: no audit log, no @-mention notifications, no live updates.
+- **There are no [events](#events).** The sandbox has no event stream and no webhooks, and nothing in it changes for one to report.
 
 ### Behaviour it reproduces
 
@@ -1319,6 +1573,8 @@ Exceeded budgets return HTTP `429` with `{ "error": "rate_limited" }` and standa
 
 Website session routes remain at 3000 requests / 15 minutes per IP. The [Sandbox API](#sandbox-api) has its own per-account budgets, see [Sandbox keys](#sandbox-keys).
 
+Opening an [event stream](#event-stream-get-apiv1events) spends these budgets like any request, once, when it connects. What streams and webhooks are limited to beyond that is in [Event limits](#event-limits). A stream costs far less than polling: one request for as long as it stays open.
+
 ### Request bodies
 
 Bodies are limited by size, by shape, and by how many are being read at once.
@@ -1420,6 +1676,16 @@ Common codes:
 | `images_too_large_to_embed` | 413 | `?images=embed` on a board whose cover images total more than 2 MiB; carries `limit` and `current`. Read it with `images=refs` |
 | `card_rate_limited` | 429 | Too many cards created in the burst window |
 | `rate_limited` | 429 | Token or IP HTTP budget exceeded, or too many request bodies in flight for one key ([Request bodies](#request-bodies)) |
+| `upgrade_required` | 426 | `GET /api/v1/events` was fetched, not opened as a WebSocket |
+| `too_many_streams` | 429 | The key, its account or organisation, or the IP address already holds as many [event streams](#event-limits) as it may |
+| `server_restarting` | 503 | An event stream was opened while the service was restarting; connect again |
+| `webhook_key_owner_required` | 403 | A webhook was set or tested by someone other than the member the key acts as ([Webhooks](#webhooks)) |
+| `invalid_webhook_url` | 400 | A webhook address was refused; `reason` says why ([Webhooks](#webhooks)) |
+| `webhook_unsupported_key` | 400 | A webhook was set or tested on a key that would never be sent an event: no `boards:read` scope, or an organisation key without the `boards.read` and `boards.list` permissions |
+| `webhook_busy` | 429 | A webhook test was asked for while a delivery to that webhook, or to its host, was in flight |
+| `webhooks_unavailable` | 503 | A webhook test could not be sent at all; it says nothing about your address. Try again after `Retry-After` |
+| `reauth_required` | 401 | A webhook was set with a session older than five minutes; sign in again at `reauthPath` |
+| `webhook_limit` | 409 | The keys of the account or organisation already have 20 webhooks between them; carries `limit` |
 | `payload_too_large` | 413 | Request body over the route's size limit, or a compressed body that unpacks past its limit; carries `maxBytes` |
 | `payload_too_complex` | 413 | JSON body with far more objects and arrays than board data has |
 | `content_length_required` | 411 | Compressed request body sent without `Content-Length` |
@@ -1457,6 +1723,7 @@ On organisation and sub-organisation boards:
 - A configured organisation bot key renders an `actor_bot` object with `{ name, avatarUrl }` in board, organisation, and enterprise audit reads. The underlying `actor_sub`/`actor_username` remains present for human accountability.
 - Audit bot identity is resolved at read time: configuring or renaming a bot changes how that key's older entries render. Revoking a configured key does not erase its historical bot attribution.
 - Organisation key creation, revocation, bot update, and bot removal are recorded in the organisation audit log.
+- Setting or removing an organisation key's [webhook](#webhooks), and a webhook being disabled after failing, are recorded there as `org_api_token.webhook_set`, `org_api_token.webhook_remove` and `org_api_token.webhook_disabled`, with the webhook's host and never its address.
 - New comments written by a configured bot key are stamped with the bot name and show a `BOT` badge. Bot stamps are server-owned and cannot be forged through whole-board writes.
 - Comment mentions (`@username`) create notification rows for matching org members who can view the board. Bot-authored notifications show the bot name while retaining the human creator's user id. One write creates at most 25 of them.
 - One write lists at most 200 itemised audit entries. A larger change, such as a whole-board `PUT` touching hundreds of cards, is recorded as its first 200 entries plus one `board.changes_truncated` entry counting the rest.
@@ -1479,6 +1746,8 @@ See the [`Examples/`](./Examples) directory:
 - [`plugin-checklist.sh`](./Examples/plugin-checklist.sh) - Board Plugin API: access probe, checklist listing, item toggle
 - [`sandbox-smoke.sh`](./Examples/sandbox-smoke.sh) - tour of the [Sandbox API](#sandbox-api) with a free sandbox key: manifest, a create/comment/move flow, and forced failures
 - [`node-sandbox-resilience.js`](./Examples/node-sandbox-resilience.js) - Node.js 18+ check that your client retries 409 and 429 and survives non-JSON 5xx, using sandbox scenarios
+- [`node-event-stream.js`](./Examples/node-event-stream.js) - Node.js 22+ [event stream](#event-stream-get-apiv1events) client: reconnects with backoff, catches up after each connect, reads a board only when its revision moved
+- [`node-webhook-receiver.js`](./Examples/node-webhook-receiver.js) - Node.js 18+ [webhook](#webhooks) receiver: verifies the signature over the raw body, answers first, de-duplicates by revision
 
 ---
 
@@ -1494,6 +1763,8 @@ See the [`Examples/`](./Examples) directory:
 8. Give each organisation automation a descriptive key name and, when it acts publicly, a distinct bot identity so audit attribution stays legible.
 9. Limit an organisation key to the endpoints its integration calls. A key without `boards.read` cannot read boards, including through the replies to its own writes.
 10. Sandbox keys (`jkb_sbx_...`) reach only fake data, but they are tied to your account and spend its sandbox budget: keep them out of public repos and revoke a leaked one. Never send a real key to the Sandbox API.
+11. [Verify every webhook](#verifying-a-webhook) before acting on it, and keep its signing secret (`whsec_...`) with your other secrets. If the secret leaks, replace it (`rotateSecret`). An unverified request to your webhook address tells you nothing.
+12. Open the [event stream](#event-stream-get-apiv1events) from a server or a script, never from a web page: the key would be readable by anyone who opens the page.
 
 ---
 
