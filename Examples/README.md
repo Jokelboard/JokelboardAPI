@@ -35,12 +35,15 @@ All examples are **self-contained** — they use only standard library HTTP clie
 | `plugin-checklist.sh`       | bash + curl + jq         | Board Plugin API: access probe, checklist summary, item toggle | curl, jq, bash, `plugin:checklist` key |
 | `sandbox-smoke.sh`          | bash + curl + jq         | **Sandbox API**: manifest, create/comment/move with chained revisions, forced 409/429/500/502 | curl, jq, bash, `JKB_SANDBOX_KEY` |
 | `node-sandbox-resilience.js` | Node.js 18+ (native fetch) | **Sandbox API**: checks that a client retries 409 and 429, never retries a 400, and survives non-JSON 5xx | Node 18+, `JKB_SANDBOX_KEY` |
+| `node-event-stream.js`      | Node.js 22+ (built-in WebSocket) | **Events**: follows boards over the event stream, reconnects with backoff, catches up after each connect | Node 22+ |
+| `node-webhook-receiver.js`  | Node.js 18+ (http, crypto) | **Events**: a webhook receiver that verifies the signature, answers first and de-duplicates by revision | Node 18+, `JKB_WEBHOOK_SECRET`, a public HTTPS address |
 
 ## Tips for Writing Your Own Client
 
 - Develop against the [Sandbox API](../README.md#sandbox-api) first: change `BASE`, the key, and the board and list ids (the sandbox's are fixed) when you go live. Try other kinds of key with `X-Sandbox-Persona` (`readonly`, `org`, `org_limited`, ...) and force the failures your code must survive with `X-Sandbox-Scenario` (`revision_conflict`, `rate_limited`, `server_error`, `bad_gateway`, ...), then re-run your tests against a scratch board you own, since the sandbox stores nothing.
 
 - Always send the latest `revision` on mutating calls to avoid 409s. `GET /api/v1/boards/:id/revision` is the cheap probe.
+- Prefer [events](../README.md#events) to a poll loop. An event only says a board changed: compare its `revision` with yours, then read the board. After connecting, reconnecting, or re-enabling a webhook, read each board's revision once, since nothing is replayed.
 - Handle `429 rate_limited` (HTTP budget) and `429 card_rate_limited` (card-create burst). Honour `RateLimit-*` / `retryAfter`.
 - Repeat GETs with `If-None-Match` from the previous `ETag` (replay the header verbatim). Unchanged boards return 304.
 - Use `?projection=cards` when you do not need comments, attachments, or cover images. The server still loads the stored document; this only shrinks the response.
